@@ -96,6 +96,52 @@ struct [[= serpent::serializable {}]] demanding {
     int absent = 0; ///< no such field, and not defaulted
 };
 
+/** A type read by a serializer of its own, from text. */
+struct tenths {
+    int value = 0;
+    friend bool operator==(const tenths &, const tenths &) = default;
+};
+
+/** Reads what a number member holds as ten times it, which no reader going by the type would. */
+struct ten_times {
+    template<typename Writer>
+    static void write(Writer &out, const int &value) {
+        out.value(value / 10);
+    }
+    template<typename Source>
+    static bool read(const Source &source, int &value) {
+        const auto held = source.template as<int>();
+        if (held) value = *held * 10;
+        return held.has_value();
+    }
+};
+
+/** A table as another writer has it: members this library would not itself write one with. */
+struct [[= serpent::serializable {}]] sent_inner {
+    std::string size;
+    int scaled = 0;
+};
+struct [[= serpent::serializable {}]] sent {
+    std::string size;
+    int scaled = 0;
+    std::string maybe;
+    sent_inner inner;
+    std::array<std::string, 2> run {};
+};
+struct [[= serpent::serializable {}]] received_inner {
+    tenths size;
+    [[= serpent::with<ten_times> {}]] int scaled = 0;
+    friend bool operator==(const received_inner &, const received_inner &) = default;
+};
+struct [[= serpent::serializable {}]] received {
+    tenths size;
+    [[= serpent::with<ten_times> {}]] int scaled = 0;
+    std::optional<tenths> maybe;
+    received_inner inner;
+    std::array<tenths, 2> run {};
+    friend bool operator==(const received &, const received &) = default;
+};
+
 /** Types a table could hold no byte of a record of: nothing to say, or nothing said. */
 struct [[= serpent::serializable {}]] nothing {};
 struct [[= serpent::serializable {}]] unsaid {
@@ -104,6 +150,25 @@ struct [[= serpent::serializable {}]] unsaid {
 struct [[= serpent::serializable {}]] holding_nothing {
     nothing inner;
 };
+
+} // namespace
+
+template<>
+struct serpent::serializer<tenths, void> {
+    template<typename Writer>
+    static void write(Writer &out, const tenths &value) {
+        out.value(std::to_string(value.value / 10) + "." + std::to_string(value.value % 10));
+    }
+    template<typename Source>
+    static bool read(const Source &source, tenths &value) {
+        const auto text = source.template as<std::string_view>();
+        if (!text || text->size() != 3 || (*text)[1] != '.') return false;
+        value.value = ((*text)[0] - '0') * 10 + ((*text)[2] - '0');
+        return true;
+    }
+};
+
+namespace {
 
 std::vector<std::byte> read_file(const std::filesystem::path &path) {
     std::ifstream in { path, std::ios::binary };
@@ -288,6 +353,22 @@ int main() {
     beyond[0].state = static_cast<mode>(9);
     const auto fallback = bjdata::decode<std::vector<with_enums>>(bjdata::encode(beyond));
     check(fallback && fallback->at(0).state == mode::fault, "a value that is no enumerator writes as the fallback");
+
+    // Members only a serializer or a codec can read, at every place a table has one.
+    const auto from_elsewhere = bjdata::encode(std::vector<sent> {
+            { "1.2", 3, "4.5", { "6.7", 8 }, { "9.0", "1.1" } },
+            { "2.3", 4, "5.6", { "7.8", 9 }, { "0.1", "2.2" } },
+    });
+    const std::vector<received> expected {
+        { { 12 }, 30, tenths { 45 }, { { 67 }, 80 }, { tenths { 90 }, tenths { 11 } } },
+        { { 23 }, 40, tenths { 56 }, { { 78 }, 90 }, { tenths { 1 }, tenths { 22 } } },
+    };
+    check(from_elsewhere[1] == std::byte { '$' }, "the records are sent as a table");
+    check(bjdata::decode<std::vector<received>>(from_elsewhere) == expected, "a member's own serializer or codec reads it from a table");
+    const auto elsewhere = bjdata::reader::over(from_elsewhere);
+    check(elsewhere[1].as<received>() == expected[1], "and from one record's handle");
+    check(elsewhere[1]["inner"].as<received_inner>() == expected[1].inner, "and from a nested record's");
+    check(!bjdata::decode<std::vector<received>>(bjdata::encode(std::vector<sent>(2))), "what the serializer refuses is refused");
 
     // Not tables: one record, a type with an optional or a growable member, and tables off.
     check(bjdata::encode(std::vector<record> { forty[0] })[1] != std::byte { '$' }, "one record is an array of objects");

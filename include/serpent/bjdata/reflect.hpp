@@ -312,24 +312,44 @@ bool read_object_body(detail::cursor &scan, const std::span<const std::byte> buf
 template<typename T>
 class table_filler;
 
+/** Where a value of a table is in its document, for a handle to be put on it. */
+struct table_site {
+    std::span<const std::byte> buffer;
+    const std::byte *container = nullptr; ///< the table's `[` or `{`
+    std::uint32_t record = 0;
+    int depth = 0;                        ///< the value's own, the root being 0
+
+    [[nodiscard]] table_site inside() const noexcept { return { this->buffer, this->container, this->record, this->depth + 1 }; }
+};
+
+/** Reads one field of a table as anything else is read, through a handle on it. */
+template<typename T>
+bool read_table_field_through_view(const soa::table &source, const table_site &site, const soa::field &field, const std::byte *at, T &into) {
+    reader held { marker::object_begin, site.buffer, site.container, site.depth };
+    place_record(held, site.container, site.record);
+    place_field(held, source, field, at);
+    return read_into(held, into);
+}
+
 /**
  * Reads one field of a table into a member, given where the field's bytes for this record are.
  *
  * What a member can take is decided by its type against the field's kind: numbers from a
  * scalar or a boolean byte, text from any of the three text forms, a nested described type from
  * a record, a fixed or growable sequence from an array, an optional from any of those or from
- * a field that is always null. False where the two cannot be reconciled or the value does not
- * fit, as anywhere else.
+ * a field that is always null. A type of any other sort - one with a serializer of its own, a
+ * variant - is read through a handle on the field. False where the two cannot be reconciled or
+ * the value does not fit, as anywhere else.
  */
 template<typename T>
-bool read_table_field(const soa::table &source, const soa::field &field, const std::byte *at, T &into) {
+bool read_table_field(const soa::table &source, const table_site &site, const soa::field &field, const std::byte *at, T &into) {
     using namespace soa;
     if constexpr (serpent::detail::optional_like<T>) {
         if (field.kind == field_kind::null) {
             into.reset();
             return true;
         }
-        return read_table_field(source, field, at, into.emplace());
+        return read_table_field(source, site, field, at, into.emplace());
     } else if constexpr (std::same_as<T, bool>) {
         if (field.kind == field_kind::boolean) {
             const auto byte = to_marker(*at);
@@ -434,7 +454,7 @@ bool read_table_field(const soa::table &source, const soa::field &field, const s
         return true;
     } else if constexpr (reflected_type<T>) {
         if (field.kind != field_kind::record) return false;
-        return table_filler<T> { source, field }.fill(at, into);
+        return table_filler<T> { source, field }.fill(site, at, into);
     } else if constexpr (serpent::detail::fixed_sequence<T> || serpent::detail::back_insertable<T>) {
         if (field.kind != field_kind::array) return false;
         const auto &layout = source.fields();
@@ -443,17 +463,17 @@ bool read_table_field(const soa::table &source, const soa::field &field, const s
         for (std::uint32_t index = field.children; index < field.next; index = layout.fields[index].next) {
             const auto &element = layout.fields[index];
             if constexpr (serpent::detail::back_insertable<T>) {
-                if (!read_table_field(source, element, at + element.offset, into.emplace_back())) return false;
+                if (!read_table_field(source, site.inside(), element, at + element.offset, into.emplace_back())) return false;
             } else {
                 if (slot == std::ranges::end(into)) return false;
-                if (!read_table_field(source, element, at + element.offset, *slot)) return false;
+                if (!read_table_field(source, site.inside(), element, at + element.offset, *slot)) return false;
                 ++slot;
             }
         }
         if constexpr (serpent::detail::fixed_sequence<T>) return slot == std::ranges::end(into);
         return true;
     } else {
-        return false;
+        return read_table_field_through_view(source, site, field, at, into);
     }
 }
 
@@ -508,14 +528,14 @@ public:
     /** Whether every member the type insists on has a field. */
     [[nodiscard]] bool complete() const noexcept { return (this->seen & required) == required; }
 
-    /** Fills `value` from the record whose bytes begin at `at`. */
-    [[nodiscard]] bool fill(const std::byte *at, T &value) const {
+    /** Fills `value` from the record at `site` whose bytes begin at `at`. */
+    [[nodiscard]] bool fill(const table_site &site, const std::byte *at, T &value) const {
         std::size_t position = 0;
         bool converted = true;
         template for (constexpr auto member : members) {
             if constexpr (!serpent::detail::has_annotation<skip>(member)) {
                 if (const auto *field = this->located[position]; field != nullptr) {
-                    if (!read_table_field(this->source, *field, at + field->offset, value.[:member:])) converted = false;
+                    if (!this->template read_member<member>(site, *field, at + field->offset, value)) converted = false;
                 }
             }
             ++position;
@@ -523,8 +543,8 @@ public:
         return converted;
     }
 
-    /** Fills `value` from record `index` of a table whose records these members are. */
-    [[nodiscard]] bool fill_record(std::uint64_t index, T &value) const {
+    /** Fills `value` from the record at `site` of a table whose records these members are. */
+    [[nodiscard]] bool fill_record(const table_site &site, T &value) const {
         // At the top, a member's field is a top-level field, placed by the table; the record's
         // own bytes are where the first field is, less its offset.
         std::size_t position = 0;
@@ -532,12 +552,24 @@ public:
         template for (constexpr auto member : members) {
             if constexpr (!serpent::detail::has_annotation<skip>(member)) {
                 if (const auto *field = this->located[position]; field != nullptr) {
-                    if (!read_table_field(this->source, *field, this->source.at(*field, index), value.[:member:])) converted = false;
+                    if (!this->template read_member<member>(site, *field, this->source.at(*field, site.record), value)) converted = false;
                 }
             }
             ++position;
         }
         return converted;
+    }
+
+private:
+    /** A member written by a codec is not what its type says, so only the codec may read it. */
+    template<std::meta::info Member>
+    [[nodiscard]] bool read_member(const table_site &site, const soa::field &field, const std::byte *at, T &value) const {
+        if constexpr (serpent::detail::member_is_projected<Member>()) {
+            auto &&projection = serpent::detail::projected<Member>(value.[:Member:]);
+            return read_table_field_through_view(this->source, site.inside(), field, at, projection);
+        } else {
+            return read_table_field(this->source, site.inside(), field, at, value.[:Member:]);
+        }
     }
 };
 
@@ -550,8 +582,10 @@ bool read_table(const reader &container, const detail::container_prefix &prefix,
     if (!filler.complete()) return false;
     out.clear();
     out.reserve(static_cast<std::size_t>(source.size()));
+    table_site site { container.buffer(), container.data() - 1, 0, container.nesting() + 1 };
     for (std::uint64_t index = 0; index < source.size(); ++index) {
-        if (!filler.fill_record(index, out.emplace_back())) return false;
+        site.record = static_cast<std::uint32_t>(index);
+        if (!filler.fill_record(site, out.emplace_back())) return false;
     }
     container.note_end(source.end());
     return true;
@@ -573,14 +607,15 @@ bool read_reflected(const reader &source, T &value) {
         // A record of a table, or a nested record in one: its members are at fixed offsets.
         soa::table layout;
         if (!layout.place_at(source.buffer(), place.container)) return false;
+        const detail::table_site site { source.buffer(), place.container, place.record, source.nesting() };
         if (place.is_record()) {
             const detail::table_filler<T> filler { layout };
-            return filler.complete() && filler.fill_record(place.record, value);
+            return filler.complete() && filler.fill_record(site, value);
         }
         const auto &field = layout.fields().fields[place.field];
         if (field.kind != soa::field_kind::record) return false;
         const detail::table_filler<T> filler { layout, field };
-        return filler.complete() && filler.fill(source.data(), value);
+        return filler.complete() && filler.fill(site, source.data(), value);
     }
     detail::cursor scanner { source.buffer(), source.data() };
     if (!detail::read_object_body(scanner, source.buffer(), value, source.nesting())) return false;
