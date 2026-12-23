@@ -378,8 +378,8 @@ bool read_table_field(const soa::table &source, const table_site &site, const so
             return direct::load_real(field.type, at, field.width, into).has_value();
         }
     } else if constexpr (mapped_enum<T>) {
-        // Text forms come from a dictionary, fixed text or a character; number forms from a
-        // scalar. A value that is no form takes the fallback, as anywhere else.
+        // Text forms come from a dictionary, fixed text or a character; whole number forms from
+        // a scalar. The forms of any other kind, and the fallback, are left to a handle.
         constexpr auto forms = enum_wire_forms<T>();
         std::optional<std::string_view> text;
         std::optional<std::int64_t> number;
@@ -402,11 +402,10 @@ bool read_table_field(const soa::table &source, const table_site &site, const so
                 text = std::string_view { reinterpret_cast<const char *>(at), 1 };
             } else {
                 std::int64_t whole = 0;
-                if (!direct::load_integer(field.type, at, field.width, whole)) return false;
-                number = whole;
+                if (direct::load_integer(field.type, at, field.width, whole)) number = whole;
             }
             break;
-        default: return false;
+        default: break;
         }
         for (const auto &form : forms) {
             const bool matches = (text && form.wire.held == as::kind::text && form.wire.text() == *text)
@@ -416,13 +415,7 @@ bool read_table_field(const soa::table &source, const table_site &site, const so
                 return true;
             }
         }
-        for (const auto &form : forms) {
-            if (form.is_fallback) {
-                into = form.value;
-                return true;
-            }
-        }
-        return false;
+        return read_table_field_through_view(source, site, field, at, into);
     } else if constexpr (std::is_enum_v<T>) {
         std::underlying_type_t<T> underlying {};
         if (field.kind != field_kind::scalar || !direct::load_integer(field.type, at, field.width, underlying)) return false;

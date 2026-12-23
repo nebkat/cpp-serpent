@@ -77,6 +77,22 @@ struct [[= serpent::serializable {}]] with_enums {
     friend bool operator==(const with_enums &, const with_enums &) = default;
 };
 
+/** Forms this library never puts in a table, but another writer does. */
+enum class [[= serpent::serializable {}]] odd_form {
+    absent [[= serpent::as(nullptr)]],
+    on [[= serpent::as(true)]],
+    half [[= serpent::as(1.5)]],
+    other [[= serpent::fallback {}]],
+};
+
+struct [[= serpent::serializable {}]] with_odd_forms {
+    odd_form nothing = odd_form::other;
+    odd_form flag = odd_form::other;
+    odd_form real = odd_form::other;
+    mode state = mode::idle;
+    friend bool operator==(const with_odd_forms &, const with_odd_forms &) = default;
+};
+
 struct [[= serpent::serializable {}]] not_a_record {
     int a = 0;
     std::optional<int> maybe;
@@ -353,6 +369,16 @@ int main() {
     beyond[0].state = static_cast<mode>(9);
     const auto fallback = bjdata::decode<std::vector<with_enums>>(bjdata::encode(beyond));
     check(fallback && fallback->at(0).state == mode::fault, "a value that is no enumerator writes as the fallback");
+
+    // Columns of nulls, booleans and reals, which are an enumeration's forms as they are in an object.
+    using namespace std::string_view_literals;
+    const auto odd_forms = "[${U\x07nothingZU\x04" "flagTU\x04realdU\x05stateZ}#U\x02" "T\x00\x00\xc0\x3f" "F\x00\x00\x00\x40"sv;
+    const std::vector<with_odd_forms> odd_expected {
+        { odd_form::absent, odd_form::on, odd_form::half, mode::fault },
+        { odd_form::absent, odd_form::other, odd_form::other, mode::fault },
+    };
+    check(bjdata::decode<std::vector<with_odd_forms>>(std::as_bytes(std::span { odd_forms })) == odd_expected,
+            "an enumeration's null, boolean and real forms are read from a table, and its fallback for the rest");
 
     // Members only a serializer or a codec can read, at every place a table has one.
     const auto from_elsewhere = bjdata::encode(std::vector<sent> {
